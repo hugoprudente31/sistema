@@ -6425,6 +6425,16 @@ async function sincronizarAgendamentoKommo(ag) {
     const kommoClient = require('./kommo/client');
     if (!ag.whatsapp) return null;
 
+    // A conversa do WhatsApp aberta pelo site pode ter chegado antes e já
+    // ligado o agendamento a um lead (kommo/siteLeadLink.js): não cria outro.
+    const jaVinculado = ag.id
+      ? await pool.query(`SELECT kommo_lead_id FROM agendamentos WHERE id = $1`, [ag.id]).catch(() => ({ rows: [] }))
+      : { rows: [] };
+    if (jaVinculado.rows[0]?.kommo_lead_id) {
+      console.log(`[kommo-sync] ag.id=${ag.id} já ligado ao lead ${jaVinculado.rows[0].kommo_lead_id} — nada a criar`);
+      return jaVinculado.rows[0].kommo_lead_id;
+    }
+
     // 1. Buscar contato existente pelo WhatsApp
     let contact = await kommoClient.findContact(ag.whatsapp).catch(() => null);
 
