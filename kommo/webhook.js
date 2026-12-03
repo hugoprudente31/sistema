@@ -11,6 +11,7 @@ const SM          = require("./bot/stateManager");
 const { processMessage, processNewLead } = require("./bot/flowEngine");
 const { adicionarBloqueio, removerBloqueio, listarBloqueios } = require("./scheduling");
 const crmLog      = require("./crmLog");
+const { vincularMensagemDoSite } = require("./siteLeadLink");
 
 function safeEqual(value, expected) {
   const a = Buffer.from(String(value || ""));
@@ -278,6 +279,11 @@ router.post("/api/kommo/message", requireWebhookSecret, async (req, res) => {
 
     trackEvent("add_message_cliente", `lead=${entry.leadId} talk=${entry.talkId} chat=${entry.chatId} text="${entry.text.slice(0,40)}"`);
     console.log(`[Kommo/Message] 💬 Contato — lead ${entry.leadId} talk=${entry.talkId} — "${entry.text.slice(0, 60)}"`);
+
+    // Mensagem pronta do site ("_Agendado pelo site._" + ID): liga esta
+    // conversa ao agendamento em vez de deixar um lead duplicado.
+    await vincularMensagemDoSite({ leadId: entry.leadId, text: entry.text })
+      .catch((e) => console.error("[site-link]", e.message));
 
     // Em modo Salesbot, TODAS as mensagens de cliente são processadas via /api/salesbot.
     // Este webhook só rastreia eventos estruturais (atendente, add_talk, add_lead).
