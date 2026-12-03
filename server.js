@@ -444,6 +444,26 @@ function isRegistroSetorRelacionamento(record) {
     normalizarTextoOrigem(record.access_tags).includes("origem:site");
 }
 
+// Tag de fluxo dos leads da LP: nasce "fluxo:pendente-confirmacao" e precisa
+// sair sozinha assim que a Central confirma (ou o agendamento segue adiante),
+// porque o painel não tem campo para editar a tag de um registro existente.
+const TAG_FLUXO_PENDENTE = "fluxo:pendente-confirmacao";
+const TAG_FLUXO_CONFIRMADO = "fluxo:confirmado";
+
+function ajustarTagsFluxoPorStatus(tagsAtuais, statusFinal) {
+  const tags = clean(tagsAtuais).split(/[;,|]/).map((t) => t.trim()).filter(Boolean);
+  if (!tags.some((t) => t.toLowerCase() === TAG_FLUXO_PENDENTE)) return null;
+  const status = normalizarTextoOrigem(statusFinal);
+  // Agendado/Reagendado continuam aguardando a confirmação da Central.
+  if (!["confirmado", "compareceu", "nao compareceu", "cancelado"].includes(status)) return null;
+  const novas = tags.filter((t) => t.toLowerCase() !== TAG_FLUXO_PENDENTE);
+  if (["confirmado", "compareceu"].includes(status) &&
+      !novas.some((t) => t.toLowerCase() === TAG_FLUXO_CONFIRMADO)) {
+    novas.push(TAG_FLUXO_CONFIRMADO);
+  }
+  return novas.join(";");
+}
+
 // Trechos da observação que denunciam o canal de captação (montados por
 // montarObservacaoPublica). Só o Super Admin enxerga.
 const PREFIXOS_OBSERVACAO_ORIGEM = ["landing page:", "campanha:", "canal:", "utm:"];
@@ -1829,6 +1849,23 @@ async function initDatabase() {
          agendado_por_nome IS DISTINCT FROM 'Setor de Relacionamento Pós Vendas'
          OR agendado_por_email IS DISTINCT FROM 'relacionamento.posvendas@sistema.local'
        )
+  `);
+
+  // Registros que já foram confirmados (ou seguiram adiante) antes da regra
+  // automática ainda carregam "fluxo:pendente-confirmacao". Mesma regra de
+  // ajustarTagsFluxoPorStatus, aplicada uma vez na subida.
+  await pool.query(`
+    UPDATE agendamentos
+       SET access_tags = NULLIF(TRIM(BOTH ';' FROM REGEXP_REPLACE(
+             REGEXP_REPLACE(access_tags, '(^|;)\\s*fluxo:pendente-confirmacao\\s*(?=;|$)', '', 'gi'),
+             ';{2,}', ';', 'g'
+           ) || CASE
+             WHEN TRANSLATE(LOWER(COALESCE(status,'')), 'ãáàâéêíóôõúç', 'aaaaeeiooouc') IN ('confirmado','compareceu')
+              AND COALESCE(access_tags,'') NOT ILIKE '%fluxo:confirmado%' THEN ';fluxo:confirmado'
+             ELSE '' END), '')
+     WHERE COALESCE(access_tags,'') ILIKE '%fluxo:pendente-confirmacao%'
+       AND TRANSLATE(LOWER(COALESCE(status,'')), 'ãáàâéêíóôõúç', 'aaaaeeiooouc')
+           IN ('confirmado','compareceu','nao compareceu','cancelado')
   `);
 
   const comprasCorrigidas = await pool.query(`
@@ -3313,6 +3350,7 @@ app.patch("/api/agendamentos/:id", async (req, res) => {
         data_entrega_os = COALESCE($27, data_entrega_os),
         patologia = COALESCE($29, patologia),
         tipo_atendimento = COALESCE($33, tipo_atendimento),
+        access_tags = COALESCE($34, access_tags),
         resultado_optometrista = CASE WHEN $31::text = 'LIMPAR' THEN NULL ELSE COALESCE($30, resultado_optometrista) END,
         agendado_por_nome = CASE
           WHEN $32::boolean THEN COALESCE(NULLIF($19,''), agendado_por_nome)
@@ -3362,7 +3400,11 @@ app.patch("/api/agendamentos/:id", async (req, res) => {
         resultadoOptometristaAtualizado,
         limparResultadoOptometrista ? 'LIMPAR' : null,
         atualizarAgendadoPor,
-        tipoAtendimentoAtualizado
+        tipoAtendimentoAtualizado,
+        ajustarTagsFluxoPorStatus(
+          current.rows[0].access_tags,
+          statusVenda || statusResultadoOptometrista || statusReagendamento || b.status || b.statusAgenda || current.rows[0].status
+        )
         ]
       );
       if (!result.rows.length) {
@@ -6371,6 +6413,13 @@ function resolverPipelineId(lojaStr) {
   return null;
 }
 
+// A loja e a Central leem a nota do Kommo: lead da LP aparece como do Setor
+// de Relacionamento Pós Vendas, igual à coluna "Agendado por" do painel.
+function origemNotaKommo(ag) {
+  if (isRegistroSetorRelacionamento(ag)) return SETOR_RELACIONAMENTO_NOME;
+  return ag.origem || 'Sistema';
+}
+
 async function sincronizarAgendamentoKommo(ag) {
   try {
     const kommoClient = require('./kommo/client');
@@ -6425,10 +6474,19 @@ async function sincronizarAgendamentoKommo(ag) {
       `• Loja: ${ag.loja || ''}`,
       ag.optometrista ? `• Optometrista: ${ag.optometrista}` : '',
       `• Tipo de atendimento: ${normalizarTipoAtendimento(ag.tipo_atendimento)}`,
-      `• Origem: ${ag.origem || 'Sistema'}`,
+      `• Origem: ${origemNotaKommo(ag)}`,
       ag.agendado_por_nome ? `• Agendado por: ${ag.agendado_por_nome}` : ''
     ].filter(Boolean).join('\n');
     await kommoClient.addNote(leadId, nota).catch(() => null);
+
+    // O lead pode ter nascido sozinho no Kommo (ex.: o cliente mandou a
+    // mensagem da LP no WhatsApp) e ficar em "Leads de entrada" ou cair na
+    // Recuperação. Com agendamento registrado, ele precisa estar na etapa de
+    // Agendamento do pipeline e com as etiquetas de agendado.
+    await require('./kommo/reminder').keepLeadScheduled({
+      kommo_lead_id: leadId,
+      status: ag.status || 'Agendado'
+    }).catch((e) => console.error(`[kommo-sync] etapa Agendamento lead=${leadId}:`, e.message));
 
     // 6. Gravar kommo_lead_id no agendamento
     await pool.query(`UPDATE agendamentos SET kommo_lead_id = $1 WHERE id = $2 AND (kommo_lead_id IS NULL OR kommo_lead_id = '')`,
@@ -6667,5 +6725,7 @@ module.exports = {
   encryptSecret,
   decryptSecret,
   hasRole,
+  ajustarTagsFluxoPorStatus,
+  origemNotaKommo,
   rodarAuditoriaIntegridadeMensal
 };

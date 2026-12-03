@@ -946,6 +946,7 @@ test('Landing Page: somente Atendimento Central pode confirmar', async function(
     assert.equal(updateParams[18], 'Setor de Relacionamento Pós Vendas', 'a autoria da LP deve permanecer com o setor criador');
     assert.equal(updateParams[20], 'Eduarda', 'o nome de quem confirmou deve ficar registrado como última alteração');
     assert.equal(updateParams[31], false, 'confirmar uma LP não pode transferir a autoria do agendamento');
+    assert.equal(updateParams[33], 'origem:site;fluxo:confirmado', 'confirmar pela Central troca a tag de fluxo pendente por confirmado');
   } finally { restoreQuery(); pool.connect = originalConnect; }
 });
 
