@@ -1,5 +1,6 @@
 // Kommo cold-lead recovery - native Salesbot launcher
 
+const { pool } = require("../lib/db");
 const kommo = require("./client");
 const { pool } = require("../lib/db");
 const SM = require("./bot/stateManager");
